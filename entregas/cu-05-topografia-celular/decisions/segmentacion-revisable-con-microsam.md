@@ -1,6 +1,9 @@
 # Segmentación revisable con μSAM
 
-**Estado:** aplicada en la campaña de selección de núcleos.
+**Estado:** aplicada en la campaña de selección de núcleos. Sustituida el
+1 de diciembre de 2026 por la [segmentación 3D con Cellpose-SAM](segmentacion-3d-con-cellpose.md):
+la propagación de μSAM produce máscaras con forma de cilindro en Z. μSAM queda
+para corregir núcleos dudosos y sus 51 máscaras se conservan como referencia.
 
 ## Decisión
 

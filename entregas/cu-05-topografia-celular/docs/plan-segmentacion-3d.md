@@ -1,0 +1,283 @@
+# Plan de implementación: segmentación 3D con Cellpose-SAM
+
+Plan del 1 de diciembre de 2026 para sustituir las máscaras de μSAM por una
+segmentación 3D automática y rehacer las medidas antes de la presentación del
+**11 de diciembre**. La decisión y su motivación están en el
+[ADR de segmentación 3D](../decisions/segmentacion-3d-con-cellpose.md).
+
+Este documento está pensado para que otra persona o agente continúe el trabajo
+sin el contexto de la conversación en que se decidió. Cada fase tiene una
+tarjeta en Trello con el mismo nombre.
+
+## Cómo trabajar
+
+- Leer antes `AGENTS.md` (local, ignorado en Git), el [ADR](../decisions/segmentacion-3d-con-cellpose.md)
+  y la [spec de visión](../specs/vision-por-computador.md).
+- Trabajar desde `entregas/cu-05-topografia-celular/`, **en la rama `main`**.
+  Hacer **un commit por fase** (o por paso que deje los tests en verde), con
+  mensajes `feat(cu-05): ...` / `docs(cu-05): ...` en español.
+  No subir `data/`, `output/`, `tmp/` ni `var/`.
+- **Entornos:** `vpc2` (Cellpose 4.2.1.1, Torch) para todo lo local y
+  `topografia-microsam` solo para napari/μSAM. La `.venv` está desactualizada:
+  no usarla.
+- **Tests:** son `unittest`. Línea base: 87 pruebas en verde en los dos entornos.
+
+  ```bash
+  PYTHONPATH=src /home/veleiro/anaconda3/envs/vpc2/bin/python -m unittest discover -s tests
+  ```
+
+- **GPU local:** RTX 3060 Laptop con 6 GB y 14 GB de RAM. Sirve para recortes y
+  pilas pequeñas. Las pilas completas de 1464 × 1464 necesitan un equipo con más
+  memoria (fase 2).
+- Los ensayos y diagnósticos van en `tmp/experimentos/<tema>-<fecha>/`. Los
+  resultados definitivos van en `output/datos/`.
+- Al terminar una fase: mover su tarjeta de Trello a **Hecho**, comentar el
+  resultado con cifras y enlaces, y marcar aquí la fase como hecha.
+
+### Qué debe hacer la persona del equipo
+
+- Dejar preparado, antes de la fase 2, el acceso al equipo de cómputo que se
+  vaya a usar. El agente no debe gestionar credenciales.
+- Marcar los extremos en Z de la referencia en la fase 4 (unos 30–45 minutos).
+- Revisar en napari la muestra y los casos dudosos en la fase 6.
+- Confirmar con el grupo de investigación qué imágenes son réplicas
+  independientes. No bloquea la segmentación, pero sí la evaluación del few-shot.
+
+## Punto de partida
+
+- Commits de base: `087a984`, `fc38851` y `4e53d65` (1 de diciembre).
+- Ensayos locales que justifican la decisión:
+  - `tmp/experimentos/diagnostico-segmentacion-2026-12-01/`: `montaje.png`
+    (intensidades), `mascaras.png` (máscaras μSAM en XY/XZ), `comparacion.png`
+    y `comparacion-3d.html` (μSAM frente a Cellpose 3D en `control 2 raw`).
+  - `tmp/experimentos/cellpose3d-g10-2026-12-01/`: `segmentar.py`, `revisar.py`
+    y figuras de `canales g10` y `canales g10 2`.
+- Parámetros de los ensayos: `cpsam` en `control 2 raw` y `cpsam_v2` en G10, `do_3D=True`, `anisotropy = dz / dxy_trabajo`,
+  `flow3D_smooth=1`, `cellprob_threshold=0`, `normalize=False` tras recortar por
+  percentiles 1–99,8 y `max_size_fraction=1.0`.
+- Problemas observados en el ensayo:
+  1. Fragmentos de 33–68 µm³ junto a núcleos reales.
+  2. Contorno estirado en Z por el emborronamiento axial, sobre todo por abajo
+     en XZ: la máscara se extiende 3–6 µm más que la anchura a media altura
+     del perfil.
+  3. Bordes en dientes de sierra: cambian el volumen menos del 1 % con
+     σ = 0,15 µm, pero la superficie un 13–27 %.
+- Memoria: una pila RAW completa a 0,25 µm/px se convierte en unos
+  520 × 732 × 732 vóxeles tras remuestrear Z, con varios GB de flujos.
+  No cabe en local.
+
+## Series y resolución de trabajo
+
+| Serie | Pilas | Paso nativo XY / Z | Trabajo XY | Uso |
+|---|---|---|---|---|
+| RAW 7 µm (63x) | `control raw`, `control 2 raw`, `control 3 raw`, `8 um surcos raw 2`, `8 um surcos raw`* | 0,126 / 1,0 µm | 0,25 µm | Principal: volumen, grosor y ejes |
+| G10 10 µm (63x) | `canales g10`, `canales g10 2`, `canales g10 3`, `control 1`, `control 2`, `control 3` | 0,063 / 0,33 µm | 0,126 µm | Descriptiva: volumen completo, ejes e inclinación |
+| HDF 30 µm (20x) | `30 um HDF`, `30 um HDF 2`, `control 30 um HDF`, `control 30 um HDF 2` | 0,568 / 2,0 µm | nativa | Solo 2D: área máxima, elongación y orientación |
+
+\* `8 um surcos raw` solo tiene overlays RGB. Usar la señal azul del overlay
+(`--senal azul-overlay` en el lector actual) y marcar sus núcleos como de menor calidad.
+Las carpetas `8 um surcos raw*` corresponden a surcos de **7 µm**
+(`microsam/entrada.nombre_pila`).
+
+## Fases
+
+### Fase 0 · Lector unificado y preparación de la señal (2 dic)
+
+**Objetivo:** una función que devuelva para cualquier pila el volumen DAPI en
+`float32`, el espaciado Z/Y/X en µm, la máscara de exclusión y la procedencia.
+
+- Reutilizar `microsam/entrada.describir` (TIFF directo `ch00` o `azul-overlay`,
+  calibración XML) y `datos/entrada` + `datos/preprocesado` para las series
+  antiguas RGB con anotaciones. No duplicar la lógica de calibración.
+- Reducción en XY por factor entero (media de bloques, no saltar píxeles) hasta
+  la resolución de trabajo de la tabla. Actualizar el espaciado.
+- Contraste con percentiles 1–99,8 sobre los vóxeles válidos de toda la pila.
+  Registrar los límites.
+- Nuevo módulo sugerido: `src/topografia_celular/cellpose/volumen.py`.
+
+**Aceptación:** tests con una pila sintética (orden Z, espaciado tras reducir,
+exclusión a cero, percentiles reproducibles). Las 15 carpetas se leen sin
+error, excepto las que ya se documentan como incompatibles; para esas se da
+un motivo explícito.
+
+### Fase 1 · Segmentación 3D local y flujos reutilizables (2–3 dic)
+
+**Objetivo:** `segmentar_volumen(volumen, espaciado, parametros) → etiquetas, flujos, procedencia`.
+
+- Reutilizar `cellpose/modelo.sesion_modelo` y `describir_modelo`, que ya
+  registran la huella de los pesos y las versiones.
+  `Configuracion` gana un bloque 3D: `do_3D`, `anisotropia`, `flow3D_smooth`,
+  `umbral_probabilidad`, `resolucion_xy_um` y `volumen_minimo_um3`.
+- **Guardar los flujos** (`dP` y `cellprob` en `float16`, comprimidos) para
+  recalcular las máscaras con otros umbrales sin volver a ejecutar la red.
+  Comprobar la firma de `cellpose.dynamics.compute_masks` o
+  `resize_and_compute_masks` en 4.2.1.1.
+- Comando: `python -m topografia_celular.cellpose.volumen --pila '<carpeta>' --salida <ruta> [--recorte z0:z1,y0:y1,x0:x1]`.
+- Salida por pila: `output/datos/<serie>/<grupo>/<pila>/cellpose3d/` con
+  `procedencia.json`, `etiquetas-propuesta.tif`, `flujos.npz` y `entrada.tif`.
+  No tocar las carpetas de μSAM existentes.
+
+**Aceptación:** repetir el ensayo de `control 2 raw` (recorte
+`z 52:92, y 1150:1450, x 150:1000`, reducción ×2). Ese ensayo usó los pesos
+`cpsam` anteriores; con `cpsam_v2` deben salir 7 ± 1 objetos con un relleno
+de 0,65–0,80, y sus volúmenes quedan como nueva línea base. Recalcular desde los flujos con otro umbral
+debe dar el mismo resultado que ejecutar la red con ese umbral.
+`canales g10` y `canales g10 2` completos en local.
+
+### Fase 2 · Ejecución de pilas completas en un equipo con más memoria (3 dic)
+
+**Objetivo:** ejecutar la fase 1 sobre las pilas completas en una GPU de
+≥ 24 GB con ≥ 32 GB de RAM.
+
+- Requisito: acceso al equipo de cómputo preparado por la persona del equipo.
+- La ejecución debe ser independiente del equipo concreto. El módulo sugerido
+  es `src/topografia_celular/cellpose/remoto.py`, con las dependencias del
+  ejecutor importadas de forma diferida y las mismas versiones que
+  `pyproject.toml` (`cellpose==4.2.1.1`, `tifffile`).
+- Trabajar con el volumen ya preparado en la fase 0 y recuperar etiquetas y
+  flujos. Registrar en la procedencia la GPU, el entorno, las versiones y la
+  duración.
+- Opción de CLI: `--remoto`. Sin ella, todo sigue funcionando en local.
+
+**Aceptación:** `canales g10 2` da en remoto el mismo resultado que en local
+(igual número de objetos, volúmenes dentro de ±1 %). Las 15 pilas quedan
+procesadas, o con un error documentado.
+
+### Fase 3 · Posproceso: fragmentos, borde en Z y suavizado (4 dic)
+
+**Objetivo:** convertir la propuesta en máscaras medibles sin añadir vóxeles
+fuera de la propuesta.
+
+1. **Volumen mínimo:** eliminar objetos de menos de 150 µm³ y registrarlos.
+2. **Borde en Z por intensidad:** para cada objeto, suavizar la señal
+   (σ ≈ 0,25 µm en XY y 0,5 µm en Z) y tomar como `I_ref` el percentil 90 dentro
+   del núcleo erosionado. Quitar los vóxeles con intensidad menor que `f · I_ref`
+   (f a calibrar en la fase 4; valores iniciales 0,3, 0,4 y 0,5). Después,
+   conservar la componente conexa mayor y rellenar huecos por corte XY (los
+   nucléolos son oscuros).
+3. **Suavizado:** `medicion/suavizado.comparar` con σ = 0,15 µm. Guardar ambas
+   versiones y el cambio de volumen.
+4. **Incidencias** por objeto:
+   - `toca_borde_xy`, `toca_extremo_z`, `n_planos < 3`.
+   - `relleno > 0,85` (forma de cilindro sospechosa).
+   - Varias componentes antes de conservar la mayor.
+   - Extensión en Z menos FWHM mayor de 6 µm.
+   - Volumen fuera del percentil 1–99 de la serie.
+
+**Aceptación:** tests con un elipsoide sintético emborronado en Z (PSF gaussiana
+conocida): el borde por intensidad recupera la extensión real ± 1 plano, el
+suavizado con σ = 0,15 µm cambia el volumen menos del 2 % y nunca se añaden
+vóxeles fuera de la propuesta. Figuras de revisión regeneradas para
+`canales g10 2` sin los fragmentos 3–5.
+
+### Fase 4 · Calibración mínima y comparación con μSAM (4–5 dic)
+
+**Objetivo:** fijar `cellprob_threshold` y `f` con una referencia pequeña y
+documentada.
+
+- **Referencia:** 8 núcleos (3 de `control raw` o `control 2 raw`, 3 de
+  `8 um surcos raw 2` y 2 de G10).
+  - **XY:** el contorno del corte central de la máscara μSAM ya revisada. Es
+    fiable en XY; el problema estaba en Z.
+  - **Z:** la persona del equipo marca en napari el primer y el último corte
+    con núcleo visible. Se guardan en `tmp/experimentos/calibracion-3d/referencia.json`.
+- **Rejilla:** `cellprob_threshold` en {0, 1, 2} × `f` en {sin recorte, 0,3, 0,4, 0,5}.
+  Recalcular desde los flujos guardados, sin repetir la red.
+- **Criterios:** IoU del corte central ≥ 0,85 y error de los extremos en Z de
+  como máximo 1 plano (1 µm en RAW, 0,33 µm en G10). Ante un empate, elegir la
+  opción más simple.
+- **Comparación con las 51 máscaras μSAM:** emparejar por solapamiento máximo y
+  dar volumen, relleno, extensión en Z y diferencia relativa. Tabla y figura
+  para la presentación.
+
+**Aceptación:** parámetros elegidos escritos en el ADR (sección Decisión) y en
+`Configuracion`. Tabla `output/datos/comparacion-microsam-cellpose.csv` y figura.
+
+### Fase 5 · Medidas por núcleo (6 dic)
+
+Una tabla por pila (`medidas.csv`) y otra por serie, con:
+
+- `volumen_um3` (sin suavizar) y `volumen_suavizado_um3`.
+- `grosor_z_fwhm_um`: anchura a media altura del perfil de intensidad en Z sobre
+  la huella XY, restando el fondo de un anillo exterior e interpolando.
+- `area_max_um2` y el corte en que ocurre.
+- Ejes `a ≥ b ≥ c` y relaciones (`medicion/geometria.geometria`).
+- `inclinacion_grados`: ángulo entre el eje menor y Z. Requiere que `geometria`
+  devuelva también los autovectores (`eigh`).
+- `volumen_tramo_7um`: centrado en el centro de masas en Z, con la lógica de
+  pesos de `medicion/tramos.medir_tramo`. Solo para comparar.
+- Incidencias, estado de revisión, `admitido_analisis` y huella de la máscara.
+- En **HDF** se marcan como no admitidas las medidas 3D. Se calculan el área
+  máxima, la elongación y la orientación en XY sobre el corte de área máxima.
+- En **G10**, el grosor por FWHM no representa el grosor del núcleo inclinado:
+  usar el eje `c` y la inclinación.
+
+**Aceptación:** tests con elipsoides sintéticos rotados (ejes invariantes a la
+rotación ± 3 % e inclinación correcta ± 3°) y con un elipsoide emborronado
+(FWHM conocido ± 0,5 µm).
+
+### Fase 6 · Revisión visual (7 dic)
+
+- Muestra aleatoria del 10 % por pila (mínimo 3, semilla 2026) más todos los
+  núcleos con incidencias.
+- Visor en napari (`topografia-microsam`) con la señal, las etiquetas editables
+  y la lista de núcleos que revisar. Guardar `etiquetas-revisadas.tif` y una
+  columna `revision` (`admitida`, `corregida`, `descartada` + nota). Se puede
+  reutilizar la interfaz de `microsam/interfaz.py` para las correcciones.
+- Recalcular las medidas de los corregidos.
+
+**Aceptación:** todas las incidencias tienen una decisión. Se informa del
+porcentaje de la muestra aleatoria que necesitó corrección, que sirve como
+indicador de calidad para la presentación.
+
+### Fase 7 · Integración con comparación y few-shot (8 dic)
+
+- `medicion/comparacion.py`: resúmenes por condición con la mediana por imagen
+  de volumen, grosor y ejes. RAW como comparación principal; G10 y HDF aparte.
+- `prediccion/casos.py`: regenerar `output/datos/few-shot/casos-por-imagen.json`
+  desde las nuevas tablas. Mantener la agrupación por carpeta y la advertencia
+  de que la independencia de las réplicas está pendiente.
+- Trasladar las tablas de tramos y las sesiones μSAM a `output/descartados/` con
+  un registro de rutas, como en `tmp/experimentos/2026-11-10/traslados.json`.
+- Regenerar las figuras de `presentacion/figuras/resultados/`.
+
+**Aceptación:** los comandos de `ARCHITECTURE.md` funcionan sobre las nuevas
+tablas y las figuras se regeneran sin pasos manuales.
+
+### Fase 8 · Documentación y cierre (9 dic; margen el 10)
+
+- Actualizar la [spec de visión](../specs/vision-por-computador.md) (segmentar,
+  asociar entre capas, criterios), `ARCHITECTURE.md`, `README.md` y
+  `docs/procesamiento.md` con los comandos nuevos.
+- ADR con los parámetros definitivos y las cifras de la fase 4.
+- Sección de limitaciones para la presentación:
+  - 8 bits con poco rango útil.
+  - Emborronamiento axial.
+  - HDF solo en 2D.
+  - Sin ground truth: la calibración es mínima.
+
+**Aceptación:** tests en verde en los dos entornos y documentación sin
+referencias a comandos retirados.
+
+## Riesgos y salidas
+
+| Riesgo | Salida |
+|---|---|
+| Sin acceso a un equipo con más memoria | Procesar por bloques en XY con solape (64 px) en local y unir por solapamiento. Más lento, pero viable. |
+| El criterio por intensidad agujerea los núcleos | Rellenar huecos en 3D y por corte, o usar solo `cellprob_threshold`. |
+| Calibración sin una opción que cumpla los criterios | Elegir la mejor, documentar el error obtenido y presentarlo como incertidumbre. |
+| Falta tiempo antes del 11 | Prioridad: fases 0–5 en RAW, comparación con μSAM y figuras. G10 descriptivo y HDF 2D pueden quedar como trabajo en curso. |
+
+## Estado
+
+| Fase | Tarjeta | Estado |
+|---|---|---|
+| 0 · Lector y preparación | [Trello](https://trello.com/c/PBlANcFx) | Pendiente |
+| 1 · Segmentación 3D local | [Trello](https://trello.com/c/sGbTGc5M) | Pendiente |
+| 2 · Pilas completas | [Trello](https://trello.com/c/cTLgEuDb) | Pendiente |
+| 3 · Posproceso | [Trello](https://trello.com/c/9fqIwzAJ) | Pendiente |
+| 4 · Calibración y comparación | [Trello](https://trello.com/c/SyMmqfTc) | Pendiente |
+| 5 · Medidas | [Trello](https://trello.com/c/WaRhva8g) | Pendiente |
+| 6 · Revisión | [Trello](https://trello.com/c/w0Exd1Kx) | Pendiente |
+| 7 · Integración | [Trello](https://trello.com/c/LYfruOib) | Pendiente |
+| 8 · Documentación | [Trello](https://trello.com/c/2LfRstR9) | Pendiente |

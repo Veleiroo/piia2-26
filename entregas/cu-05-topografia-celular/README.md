@@ -142,6 +142,11 @@ decisiones sobre [segmentación con μSAM](decisions/segmentacion-revisable-con-
 [volumen a profundidad común](decisions/volumen-a-profundidad-comun.md) y
 [el diseño del few-shot](decisions/few-shot-estructurado-por-muestra.md).
 
+El 1 de diciembre se decidió pasar a una [segmentación 3D automática con
+Cellpose-SAM](decisions/segmentacion-3d-con-cellpose.md). La implementación
+sigue el [plan de segmentación 3D](docs/plan-segmentacion-3d.md), con una
+tarjeta de Trello por fase.
+
 ## Procesar las pilas
 
 El procesamiento se ejecuta desde el paquete Python; el notebook se mantiene

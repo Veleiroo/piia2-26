@@ -1,6 +1,10 @@
 # Medir volumen a una profundidad física común
 
 **Estado:** aplicada en el piloto de medidas. La profundidad del piloto es de 7 µm.
+Desde el 1 de diciembre de 2026 es una medida de comparación: la
+[segmentación 3D con Cellpose-SAM](segmentacion-3d-con-cellpose.md) mide el núcleo
+completo, su grosor y sus ejes. En G10 los núcleos inclinados hacen que una
+ventana horizontal no represente la misma parte de cada núcleo.
 
 ## Decisión
 
