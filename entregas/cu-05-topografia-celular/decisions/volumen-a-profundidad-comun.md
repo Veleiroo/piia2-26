@@ -37,6 +37,6 @@ recorte en el piloto. La validación de contornos requiere revisión visual.
 
 ## Referencias
 
-- [Exportador de tramos](../src/topografia_celular/tramos.py)
+- [Exportador de tramos](../src/topografia_celular/medicion/tramos.py)
 - [Pruebas con geometría y pasos Z conocidos](../tests/test_tramos.py)
 - [Guía y comando de medición](../docs/seleccion-nucleos.md#medir-una-profundidad-común)
