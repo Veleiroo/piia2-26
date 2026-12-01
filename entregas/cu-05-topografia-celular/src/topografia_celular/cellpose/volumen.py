@@ -6,17 +6,19 @@ con `microsam.entrada.describir`. Ambas acaban en el mismo volumen Z/Y/X con
 su calibración, exclusión y procedencia.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import argparse
+import json
 import math
 import sys
+import time
 
 import numpy as np
 import tifffile
 
-from ..configuracion import DATOS
-from ..datos.archivos import huella
+from ..configuracion import DATOS, SALIDAS, Configuracion
+from ..datos.archivos import guardar_json, huella, verificar
 from ..datos.entrada import leer_metadatos, leer_plano_dapi, listar_planos, validar_cabeceras
 from ..datos.preprocesado import mascara_exclusion, proponer_exclusion
 from ..microsam.entrada import describir, nombre_pila
@@ -173,6 +175,175 @@ def huellas_originales(pila: PilaLeida) -> dict:
     return {str(p.relative_to(pila.carpeta)): huella(p) for p in pila.archivos}
 
 
+def recortar(pila: PilaLeida, recorte: tuple[slice, slice, slice] | None) -> PilaLeida:
+    """Trabajar sobre una región nativa Z/Y/X; se usa en ensayos y calibraciones."""
+    if recorte is None:
+        return pila
+    volumen = pila.volumen[recorte]
+    if volumen.size == 0:
+        raise ValueError("El recorte no contiene vóxeles.")
+    return PilaLeida(pila.carpeta, np.ascontiguousarray(volumen), pila.exclusion[recorte[1:]],
+                     pila.espaciado_um_zyx, pila.formato, pila.archivos, pila.roi_excluida)
+
+
+def leer_recorte(texto: str | None) -> tuple[slice, slice, slice] | None:
+    """Convertir `z0:z1,y0:y1,x0:x1` (píxeles nativos) en cortes de NumPy."""
+    if not texto:
+        return None
+    partes = texto.split(",")
+    if len(partes) != 3:
+        raise ValueError("El recorte se indica como z0:z1,y0:y1,x0:x1.")
+    cortes = []
+    for parte in partes:
+        inicio, fin = (int(v) if v else None for v in parte.split(":"))
+        cortes.append(slice(inicio, fin))
+    return tuple(cortes)
+
+
+# ---------------------------------------------------------------- segmentación
+
+@dataclass(frozen=True)
+class Parametros3D:
+    """Parámetros de Cellpose-SAM en 3D. Se fijan tras la calibración de la fase 4."""
+    modelo: str = "cpsam_v2"
+    flow3D_smooth: float = 1.0
+    umbral_probabilidad: float = 0.0
+    umbral_flujo: float = 0.4
+    volumen_minimo_cellpose_um3: float = 10.0  # solo motas; el filtro de 150 µm³ es del posproceso
+    niter: int = 200
+    batch_size: int = 8
+
+
+def inferir_flujos(modelo, preparado: VolumenPreparado, parametros: Parametros3D) -> tuple[np.ndarray, np.ndarray]:
+    """Ejecutar la red en XY, ZY y ZX; devolver flujos 3D y probabilidad en float16.
+
+    Cellpose remuestrea Z con `anisotropy` para trabajar con vóxeles cúbicos y
+    devuelve los flujos ya en la rejilla de trabajo. Se guardan en float16 y las
+    máscaras se calculan siempre desde esa copia, para que recalcularlas más
+    tarde dé exactamente el mismo resultado.
+    """
+    dz, dy, _ = preparado.espaciado_um_zyx
+    _, flujos, _ = modelo.eval(
+        preparado.senal, z_axis=0, do_3D=True, anisotropy=dz / dy, normalize=False,
+        diameter=None, flow3D_smooth=parametros.flow3D_smooth, batch_size=parametros.batch_size,
+        compute_masks=False)
+    dP, probabilidad = np.asarray(flujos[1]), np.asarray(flujos[2])
+    if dP.shape != (3, *preparado.senal.shape) or probabilidad.shape != preparado.senal.shape:
+        raise ValueError(f"Flujos inesperados: {dP.shape}, {probabilidad.shape}")
+    return dP.astype(np.float16), probabilidad.astype(np.float16)
+
+
+def mascaras_desde_flujos(dP: np.ndarray, probabilidad: np.ndarray, espaciado_um_zyx,
+                          parametros: Parametros3D, dispositivo=None) -> np.ndarray:
+    """Seguir los flujos en 3D y agrupar vóxeles en núcleos (sin volver a ejecutar la red)."""
+    import torch
+    from cellpose import dynamics
+
+    voxel = float(np.prod(espaciado_um_zyx))
+    etiquetas = dynamics.resize_and_compute_masks(
+        dP.astype(np.float32), probabilidad.astype(np.float32), niter=parametros.niter,
+        cellprob_threshold=parametros.umbral_probabilidad, flow_threshold=parametros.umbral_flujo,
+        do_3D=True, min_size=max(1, int(round(parametros.volumen_minimo_cellpose_um3 / voxel))),
+        max_size_fraction=1.0, resize=None, device=dispositivo or torch.device("cpu"))
+    etiquetas = np.asarray(etiquetas)
+    if etiquetas.shape != probabilidad.shape:
+        raise ValueError(f"Etiquetas con forma inesperada: {etiquetas.shape}")
+    return etiquetas.astype(np.uint32)
+
+
+def resumir_objetos(etiquetas: np.ndarray, espaciado_um_zyx) -> list[dict]:
+    """Volumen, extensión en Z, relleno y contacto con el borde de cada objeto."""
+    from scipy import ndimage as ndi
+
+    voxel = float(np.prod(espaciado_um_zyx))
+    objetos = []
+    for i, caja in enumerate(ndi.find_objects(etiquetas), start=1):
+        if caja is None:
+            continue
+        m = etiquetas[caja] == i
+        areas = m.sum(axis=(1, 2))
+        areas = areas[areas > 0]
+        objetos.append({
+            "id": i, "n_voxeles": int(m.sum()), "volumen_um3": round(float(m.sum() * voxel), 2),
+            "z": [int(caja[0].start), int(caja[0].stop - 1)], "n_planos": int(len(areas)),
+            "relleno": round(float(areas.sum() / (areas.max() * len(areas))), 3),
+            "toca_borde_xy": bool(caja[1].start == 0 or caja[2].start == 0
+                                  or caja[1].stop == etiquetas.shape[1] or caja[2].stop == etiquetas.shape[2]),
+            "toca_extremo_z": bool(caja[0].start == 0 or caja[0].stop == etiquetas.shape[0]),
+        })
+    return objetos
+
+
+def _tif(ruta: Path, datos: np.ndarray) -> None:
+    tifffile.imwrite(ruta, datos, photometric="minisblack", metadata={"axes": "ZYX" if datos.ndim == 3 else "YX"})
+
+
+def guardar(destino: Path, preparado: VolumenPreparado, etiquetas: np.ndarray, dP: np.ndarray,
+            probabilidad: np.ndarray, procedencia: dict) -> dict:
+    """Escribir la propuesta en una carpeta nueva; nunca sobrescribir resultados anteriores."""
+    if destino.exists() and any(destino.iterdir()):
+        raise ValueError(f"La salida {destino} ya contiene archivos; usa una carpeta nueva.")
+    destino.mkdir(parents=True, exist_ok=True)
+    _tif(destino / "entrada.tif", np.round(preparado.senal * 65535).astype(np.uint16))
+    _tif(destino / "exclusion.tif", preparado.exclusion.astype(np.uint8))
+    _tif(destino / "etiquetas-propuesta.tif",
+         etiquetas.astype(np.uint16 if etiquetas.max() < 2 ** 16 else np.uint32))
+    np.savez_compressed(destino / "flujos.npz", dP=dP, probabilidad=probabilidad)
+    procedencia = {**procedencia, "archivos": {
+        nombre: huella(destino / nombre)
+        for nombre in ("entrada.tif", "exclusion.tif", "etiquetas-propuesta.tif", "flujos.npz")}}
+    guardar_json(destino / "procedencia.json", procedencia)
+    return procedencia
+
+
+def segmentar(carpeta: Path, destino: Path, parametros: Parametros3D = Parametros3D(),
+              recorte: tuple[slice, slice, slice] | None = None, resolucion_xy_um: float | None = None,
+              permitir_cpu: bool = False, sesion=None) -> dict:
+    """Leer, preparar, inferir, calcular máscaras y guardar una pila completa o un recorte."""
+    from .modelo import describir_modelo, sesion_modelo
+
+    pila = leer_pila(carpeta)
+    originales = huellas_originales(pila)
+    pila = recortar(pila, recorte)
+    preparado = preparar_volumen(pila, resolucion_xy_um)
+    del pila
+    sesion = sesion or sesion_modelo
+    inicio = time.time()
+    with sesion(Configuracion(modelo=parametros.modelo, permitir_cpu=permitir_cpu)) as (modelo, dispositivo):
+        descripcion_modelo = describir_modelo(modelo, dispositivo)
+        dP, probabilidad = inferir_flujos(modelo, preparado, parametros)
+        segundos_red = time.time() - inicio
+        etiquetas = mascaras_desde_flujos(dP, probabilidad, preparado.espaciado_um_zyx, parametros, dispositivo)
+    procedencia = {
+        "version": 1, "metodo": "cellpose_sam_3d", "estado_revision": "propuesta",
+        **preparado.procedencia,
+        "recorte_px_nativos_zyx": None if recorte is None else [[c.start, c.stop] for c in recorte],
+        "parametros": asdict(parametros), "anisotropia": preparado.espaciado_um_zyx[0] / preparado.espaciado_um_zyx[1],
+        "modelo": descripcion_modelo, "segundos_red": round(segundos_red, 1),
+        "segundos_total": round(time.time() - inicio, 1), "huellas_originales": originales,
+        "objetos": resumir_objetos(etiquetas, preparado.espaciado_um_zyx),
+    }
+    return guardar(destino, preparado, etiquetas, dP, probabilidad, procedencia)
+
+
+def recalcular(origen: Path, destino: Path, parametros: Parametros3D) -> dict:
+    """Nuevas máscaras desde los flujos guardados de otra ejecución, sin usar la GPU."""
+    anterior = json.loads((origen / "procedencia.json").read_text())
+    verificar(origen, anterior["archivos"])
+    if parametros.modelo != anterior["parametros"]["modelo"] or \
+            parametros.flow3D_smooth != anterior["parametros"]["flow3D_smooth"]:
+        raise ValueError("Modelo y suavizado de flujos dependen de la red: repite la inferencia.")
+    flujos = np.load(origen / "flujos.npz")
+    espaciado = tuple(anterior["espaciado_trabajo_um_zyx"])
+    etiquetas = mascaras_desde_flujos(flujos["dP"], flujos["probabilidad"], espaciado, parametros)
+    senal = tifffile.imread(origen / "entrada.tif").astype(np.float32) / 65535
+    preparado = VolumenPreparado(senal, tifffile.imread(origen / "exclusion.tif") > 0, espaciado, {})
+    procedencia = {**{k: v for k, v in anterior.items() if k != "archivos"},
+                   "parametros": asdict(parametros), "recalculado_desde": str(origen),
+                   "objetos": resumir_objetos(etiquetas, espaciado)}
+    return guardar(destino, preparado, etiquetas, flujos["dP"], flujos["probabilidad"], procedencia)
+
+
 def comprobar(datos: Path = DATOS) -> int:
     """Leer y preparar todas las carpetas, informando de las que no son compatibles."""
     fallos = 0
@@ -194,13 +365,42 @@ def comprobar(datos: Path = DATOS) -> int:
 def principal(argumentos: list[str] | None = None) -> int:
     interfaz = argparse.ArgumentParser(description="Segmentación 3D de núcleos con Cellpose-SAM.")
     interfaz.add_argument("--datos", type=Path, default=DATOS)
-    interfaz.add_argument("--comprobar", action="store_true",
-                          help="Leer y preparar todas las pilas sin segmentar.")
+    interfaz.add_argument("--comprobar", action="store_true", help="Leer y preparar todas las pilas sin segmentar.")
+    interfaz.add_argument("--pila", help="Carpeta de data/ que se segmenta.")
+    interfaz.add_argument("--salida", type=Path, help="Carpeta nueva; por defecto output/datos/<serie>/<grupo>/<pila>/cellpose3d.")
+    interfaz.add_argument("--recorte", help="Región nativa z0:z1,y0:y1,x0:x1 para ensayos.")
+    interfaz.add_argument("--resolucion-xy", type=float, help="µm/px de trabajo (por defecto, según la serie).")
+    interfaz.add_argument("--umbral-probabilidad", type=float, default=Parametros3D.umbral_probabilidad)
+    interfaz.add_argument("--flow3d-smooth", type=float, default=Parametros3D.flow3D_smooth)
+    interfaz.add_argument("--desde-flujos", type=Path, help="Recalcular máscaras desde una ejecución anterior.")
+    interfaz.add_argument("--permitir-cpu", action="store_true")
     opciones = interfaz.parse_args(argumentos)
     if opciones.comprobar:
         return comprobar(opciones.datos)
-    interfaz.error("Indica una acción (por ahora: --comprobar).")
-    return 2
+    parametros = Parametros3D(umbral_probabilidad=opciones.umbral_probabilidad,
+                              flow3D_smooth=opciones.flow3d_smooth)
+    try:
+        if opciones.desde_flujos:
+            if not opciones.salida:
+                interfaz.error("--desde-flujos requiere --salida.")
+            resultado = recalcular(opciones.desde_flujos, opciones.salida, parametros)
+        elif opciones.pila:
+            carpeta = opciones.datos / opciones.pila
+            salida = opciones.salida or destino_por_defecto(carpeta, SALIDAS) / "cellpose3d"
+            resultado = segmentar(carpeta, salida, parametros, leer_recorte(opciones.recorte),
+                                  opciones.resolucion_xy, opciones.permitir_cpu)
+        else:
+            interfaz.error("Indica --comprobar, --pila o --desde-flujos.")
+    except (ValueError, RuntimeError, OSError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+    objetos = resultado["objetos"]
+    print(f"{resultado['pila']}: {len(objetos)} objetos · forma {resultado['forma_trabajo_zyx']} · "
+          f"{resultado.get('segundos_total', 0)} s")
+    for o in objetos:
+        print(f"  id {o['id']:3d}  {o['volumen_um3']:8.1f} µm³  z {o['z']}  relleno {o['relleno']}"
+              + ("  borde" if o["toca_borde_xy"] or o["toca_extremo_z"] else ""))
+    return 0
 
 
 if __name__ == "__main__":

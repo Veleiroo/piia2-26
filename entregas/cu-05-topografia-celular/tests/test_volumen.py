@@ -107,5 +107,87 @@ class PruebasPreparacion(unittest.TestCase):
         self.assertEqual(destino, Path("output/datos/7-um/surcos/7-um-surcos-raw-2"))
 
 
+try:
+    import cellpose  # noqa: F401
+    HAY_CELLPOSE = True
+except ImportError:
+    HAY_CELLPOSE = False
+
+
+class ModeloFlujos:
+    """Devuelve flujos que convergen al centro de dos esferas, como haría la red."""
+    pretrained_model = None
+
+    def __init__(self):
+        self.parametros = None
+
+    def eval(self, x, **parametros):
+        self.parametros = parametros
+        forma = x.shape
+        zz, yy, xx = np.meshgrid(*(np.arange(n) for n in forma), indexing="ij")
+        dP = np.zeros((3, *forma), np.float32)
+        probabilidad = np.full(forma, -6.0, np.float32)
+        for centro in ((4, 6, 6), (4, 16, 17)):
+            d = np.stack([centro[0] - zz, centro[1] - yy, centro[2] - xx]).astype(np.float32)
+            norma = np.sqrt((d ** 2).sum(0))
+            dentro = norma <= 3.2
+            dP[:, dentro] = 5 * d[:, dentro] / np.maximum(norma[dentro], 1)
+            probabilidad[dentro] = 6.0
+        return np.zeros(0), [None, dP, probabilidad], None
+
+
+@unittest.skipUnless(HAY_CELLPOSE, "Requiere Cellpose (entorno vpc2).")
+class PruebasSegmentacion(unittest.TestCase):
+    def setUp(self):
+        temporal = tempfile.TemporaryDirectory()
+        self.addCleanup(temporal.cleanup)
+        self.raiz = Path(temporal.name)
+        self.carpeta = self.raiz / "control prueba raw"
+        self.carpeta.mkdir()
+        escribir_xml(self.carpeta, 8, 24, 24, 0.126, 1.0)
+        generador = np.random.default_rng(1)
+        for z in range(8):
+            tifffile.imwrite(self.carpeta / f"captura_z{z:02d}_ch00.tif",
+                             generador.integers(0, 200, (24, 24), dtype=np.uint8))
+        self.modelo = ModeloFlujos()
+
+    def sesion(self, configuracion):
+        import contextlib
+        import torch
+
+        @contextlib.contextmanager
+        def abrir():
+            yield self.modelo, torch.device("cpu")
+        return abrir()
+
+    def test_segmentar_y_recalcular(self):
+        """Dos núcleos sintéticos; recalcular desde los flujos guardados reproduce las etiquetas."""
+        from topografia_celular.cellpose.volumen import Parametros3D, recalcular, segmentar
+        parametros = Parametros3D(volumen_minimo_cellpose_um3=0.01)
+        salida = self.raiz / "salida"
+        resultado = segmentar(self.carpeta, salida, parametros, resolucion_xy_um=0.126,
+                              permitir_cpu=True, sesion=self.sesion)
+        self.assertEqual(len(resultado["objetos"]), 2)
+        self.assertTrue(self.modelo.parametros["do_3D"])
+        self.assertAlmostEqual(self.modelo.parametros["anisotropy"], 1.0 / 0.126, places=3)
+        self.assertFalse(self.modelo.parametros["compute_masks"])
+        for nombre in ("entrada.tif", "etiquetas-propuesta.tif", "flujos.npz", "procedencia.json"):
+            self.assertTrue((salida / nombre).is_file())
+        copia = recalcular(salida, self.raiz / "recalculada", parametros)
+        np.testing.assert_array_equal(tifffile.imread(salida / "etiquetas-propuesta.tif"),
+                                      tifffile.imread(self.raiz / "recalculada/etiquetas-propuesta.tif"))
+        self.assertEqual(copia["recalculado_desde"], str(salida))
+
+    def test_no_sobrescribe(self):
+        """Una salida con archivos no se reutiliza."""
+        from topografia_celular.cellpose.volumen import Parametros3D, segmentar
+        salida = self.raiz / "ocupada"
+        salida.mkdir()
+        (salida / "algo.txt").write_text("x")
+        with self.assertRaises(ValueError):
+            segmentar(self.carpeta, salida, Parametros3D(volumen_minimo_cellpose_um3=0.01),
+                      resolucion_xy_um=0.126, permitir_cpu=True, sesion=self.sesion)
+
+
 if __name__ == "__main__":
     unittest.main()

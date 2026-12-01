@@ -190,6 +190,13 @@ documentada.
   dar volumen, relleno, extensión en Z y diferencia relativa. Tabla y figura
   para la presentación.
 
+- **Sensibilidad al preprocesado (observada en la fase 1):** en `canales g10 2`,
+  reducir XY por media de bloques en lugar de saltar píxeles cambió el volumen
+  un 25–30 %. El contorno XY es el mismo; la diferencia está en el extremo
+  superior en Z, donde la señal es tenue. Calibrar siempre con el preprocesado
+  definitivo de `cellpose/volumen.py` y no comparar con los ensayos del 1 de
+  diciembre.
+
 **Aceptación:** parámetros elegidos escritos en el ADR (sección Decisión) y en
 `Configuracion`. Tabla `output/datos/comparacion-microsam-cellpose.csv` y figura.
 
@@ -273,7 +280,7 @@ referencias a comandos retirados.
 | Fase | Tarjeta | Estado |
 |---|---|---|
 | 0 · Lector y preparación | [Trello](https://trello.com/c/PBlANcFx) | Hecha el 1 dic: `cellpose/volumen.py`, `--comprobar` lee las 15 carpetas |
-| 1 · Segmentación 3D local | [Trello](https://trello.com/c/sGbTGc5M) | Pendiente |
+| 1 · Segmentación 3D local | [Trello](https://trello.com/c/sGbTGc5M) | Hecha el 1 dic: `--pila`, `--recorte`, `--desde-flujos`; G10 y G10 2 en `output/datos/10-um/surcos/*/cellpose3d/` |
 | 2 · Pilas completas | [Trello](https://trello.com/c/cTLgEuDb) | Pendiente |
 | 3 · Posproceso | [Trello](https://trello.com/c/9fqIwzAJ) | Pendiente |
 | 4 · Calibración y comparación | [Trello](https://trello.com/c/SyMmqfTc) | Pendiente |
