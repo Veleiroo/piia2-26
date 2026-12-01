@@ -272,7 +272,7 @@ referencias a comandos retirados.
 
 | Fase | Tarjeta | Estado |
 |---|---|---|
-| 0 · Lector y preparación | [Trello](https://trello.com/c/PBlANcFx) | Pendiente |
+| 0 · Lector y preparación | [Trello](https://trello.com/c/PBlANcFx) | Hecha el 1 dic: `cellpose/volumen.py`, `--comprobar` lee las 15 carpetas |
 | 1 · Segmentación 3D local | [Trello](https://trello.com/c/sGbTGc5M) | Pendiente |
 | 2 · Pilas completas | [Trello](https://trello.com/c/cTLgEuDb) | Pendiente |
 | 3 · Posproceso | [Trello](https://trello.com/c/9fqIwzAJ) | Pendiente |
